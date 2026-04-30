@@ -86,7 +86,9 @@ def main() -> int:
         asc=args.asc,
         start_page=args.start_page,
         end_page=args.end_page,
-        page_load_wait=get_env_float("MYIP_PAGE_LOAD_WAIT", 8.0),
+        page_load_wait=get_env_float("MYIP_PAGE_LOAD_WAIT", 2.0),
+        page_ready_timeout=get_env_float("MYIP_PAGE_READY_TIMEOUT", 10.0),
+        page_ready_poll_frequency=get_env_float("MYIP_PAGE_READY_POLL_FREQUENCY", 0.25),
         max_retries=get_env_int("MYIP_MAX_RETRIES", 2),
         retry_sleep_seconds=get_env_float("MYIP_RETRY_SLEEP_SECONDS", 90.0),
         rate_limit_sleep_seconds=get_env_float("MYIP_RATE_LIMIT_SLEEP_SECONDS", 3600.0),
@@ -134,7 +136,19 @@ def main() -> int:
     pages_this_run = 0
 
     with ImmediateFileWriter(args.jl_output) as writer:
-        with BrowserManager(BrowserConfig(profile_dir=scraper_config.browser_profile_dir)) as browser:
+        with BrowserManager(BrowserConfig(
+            profile_dir=scraper_config.browser_profile_dir,
+            tor_mode=get_env_str("MYIP_TOR_MODE", "system"),
+            tor_host=get_env_str("MYIP_TOR_HOST", "127.0.0.1"),
+            tor_port=get_env_int("MYIP_TOR_PORT", 0) or None,
+            geckodriver_path=get_env_str("MYIP_GECKODRIVER_PATH"),
+            headless=get_env_bool("MYIP_HEADLESS", False),
+            tor_auto_start=get_env_bool("MYIP_TOR_AUTO_START", False),
+            tor_start_command=get_env_str("MYIP_TOR_START_COMMAND"),
+            page_load_strategy=get_env_str("MYIP_PAGE_LOAD_STRATEGY", "eager"),
+            block_images=get_env_bool("MYIP_BLOCK_IMAGES", True),
+            block_fonts=get_env_bool("MYIP_BLOCK_FONTS", True),
+        )) as browser:
             scraper = MyIPScraper(
                 driver=browser.driver,
                 config=scraper_config,
