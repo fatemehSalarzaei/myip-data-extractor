@@ -1,20 +1,21 @@
 import logging
-import random
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from selenium.common.exceptions import NoSuchElementException, TimeoutException, WebDriverException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from config import ScraperConfig
+
 if TYPE_CHECKING:
     from browser import BrowserManager
 
-RATELIMIT_URL_FRAGMENT = "myip.ms/info/limitexcess"
+# Matches historical behaviour: three interactive CAPTCHA solve rounds after a browser restart.
+_CAPTCHA_POST_RESTART_MAX_ATTEMPTS = 3
 
 # CSS selectors for known CAPTCHA / bot-detection elements.
 # An element must exist *and* be visible to count as a strong indicator.
@@ -98,8 +99,12 @@ def handle_captcha(
 ) -> bool:
     """Pause and wait for the user to solve a CAPTCHA if one is detected.
 
-    Keeps the browser open and prompts the user via stdin. The run only
-    continues after the user confirms the CAPTCHA has been solved.
+    When ``stop_after_detect=True`` (set via ``MYIP_CAPTCHA_STOP_AFTER_DETECT``),
+    raises ``ScraperError`` immediately on detection instead of blocking on stdin.
+    This is the recommended setting for unattended / CI runs.
+
+    When ``stop_after_detect=False``, the browser window stays open and the user
+    is prompted to solve the challenge manually before the run continues.
 
     Uses is_captcha_present() for DOM-based detection to avoid false positives.
     Returns True if a CAPTCHA was detected (and handling was triggered),
@@ -113,6 +118,12 @@ def handle_captcha(
         driver.current_url,
         driver.title,
     )
+
+    if stop_after_detect:
+        raise ScraperError(
+            f"CAPTCHA detected at {driver.current_url!r}. "
+            "Set MYIP_CAPTCHA_STOP_AFTER_DETECT=false to handle it interactively."
+        )
 
     for attempt in range(1, max_recheck + 1):
         print("\n" + "=" * 60)
@@ -135,71 +146,6 @@ def handle_captcha(
     return True
 
 
-def handle_rate_limit(
-    driver: WebDriver,
-    logger: logging.Logger,
-    *,
-    rl_attempt: int = 1,
-    base_sleep: float = 120.0,
-) -> bool:
-    """Return True and sleep if the driver landed on the rate-limit page.
-
-    Sleep duration uses exponential backoff: base_sleep * 2^(rl_attempt-1),
-    so the first hit waits 120 s, the second 240 s, and so on.
-    Returns False immediately when no rate-limit is detected.
-    """
-    if RATELIMIT_URL_FRAGMENT not in driver.current_url:
-        return False
-    wait = base_sleep * (2 ** (rl_attempt - 1))
-    logger.warning(
-        "Rate-limit page detected (attempt %s/%s). Current URL: %s — sleeping %.0f s.",
-        rl_attempt,
-        "?",
-        driver.current_url,
-        wait,
-    )
-    time.sleep(wait)
-    return True
-
-
-@dataclass
-class ScraperConfig:
-    ip_start: str = "23.227.38.0"
-    ip_end: str = "23.227.38.255"
-    sort: str = "6"
-    asc: str = "1"
-    start_page: int = 1
-    end_page: int = 5
-    # Stabilization delay applied *after* the table is found (seconds).
-    # Reduced from the old fixed 8 s — the explicit wait handles the heavy lifting.
-    page_load_wait: float = 2.0
-    # How long to wait for the target table/content before giving up (seconds).
-    page_ready_timeout: float = 10.0
-    # Poll interval for WebDriverWait (seconds).
-    page_ready_poll_frequency: float = 0.25
-    max_retries: int = 2
-    retry_sleep_seconds: float = 90.0
-    rate_limit_sleep_seconds: float = 3600.0
-    rate_limit_max_retries: int = 1
-    captcha_stabilize_seconds: float = 5.0
-    captcha_stop_after_detect: bool = True
-    # Randomised inter-request delay window (seconds)
-    inter_request_delay_min: float = 120.0
-    inter_request_delay_max: float = 240.0
-    max_pages_per_run: int = 2
-    cache_enabled: bool = True
-    cache_dir: str = ".cache"
-    checkpoint_enabled: bool = True
-    checkpoint_path: str = "state/myip_checkpoint.json"
-    browser_profile_dir: str = "./profiles/myip_selenium"
-    use_temp_profile: bool = False
-    # Override browser user-agent; None = use BrowserConfig default
-    user_agent: str | None = None
-    output_path: str = "output.json"
-    jl_output_path: str = "output.jl"
-    diagnostic_reports_dir: str = "reports"
-
-
 class MyIPScraper:
     """Navigates myip.ms pages using a Selenium WebDriver and returns raw HTML."""
 
@@ -214,6 +160,9 @@ class MyIPScraper:
         self.browser_manager = browser_manager
         self.logger = logging.getLogger("myip_ms_scraper")
 
+    def _on_rate_limit_url(self) -> bool:
+        return self.config.rate_limit_url_fragment in self.driver.current_url
+
     def _wait_for_page_ready(self, page: int) -> None:
         """Wait for the page table or content to be present in the DOM.
 
@@ -227,7 +176,7 @@ class MyIPScraper:
         """
         # The rate-limit redirect page has no data table — skip the expensive
         # content-wait so the rate-limit handler can take over immediately.
-        if RATELIMIT_URL_FRAGMENT in self.driver.current_url:
+        if self._on_rate_limit_url():
             self.logger.debug(
                 "Page %s: rate-limit URL detected — skipping content wait.", page
             )
@@ -313,8 +262,9 @@ class MyIPScraper:
     # ------------------------------------------------------------------
 
     def build_page_url(self, page: int) -> str:
+        base = self.config.myip_base_url.rstrip("/")
         return (
-            f"https://myip.ms/browse/sites/{page}"
+            f"{base}/browse/sites/{page}"
             f"/ipID/{self.config.ip_start}"
             f"/ipIDii/{self.config.ip_end}"
             f"/sort/{self.config.sort}"
@@ -347,6 +297,120 @@ class MyIPScraper:
         self._save_to_cache(target, html)
         return html
 
+    def _sleep_after_load(self) -> None:
+        if self.config.page_load_wait > 0:
+            time.sleep(self.config.page_load_wait)
+
+    def _navigate_to_target(self, page: int, url: str) -> None:
+        self.driver.get(url)
+        self._wait_for_page_ready(page)
+        self._sleep_after_load()
+
+    def _captcha_flow_after_restart(self, page: int, url: str) -> None:
+        """Post-restart CAPTCHA loop; may keep the user on stdin until resolved."""
+        if not is_captcha_present(self.driver, self.logger):
+            return
+
+        self.logger.info(
+            "CAPTCHA detected after restart — waiting for user to solve..."
+        )
+        for cap_retry in range(1, _CAPTCHA_POST_RESTART_MAX_ATTEMPTS + 1):
+            print("\n" + "=" * 60)
+            print("CAPTCHA detected after browser restart.")
+            print(
+                "Solve the CAPTCHA in the browser (e.g. click 'I\u2019m a human being'),"
+            )
+            input("then press Enter to continue...  ")
+            print("=" * 60 + "\n")
+            time.sleep(self.config.captcha_stabilize_seconds)
+            if not self._on_rate_limit_url():
+                self.logger.info("User confirmed → resuming scraping on page %s.", page)
+                break
+            self.logger.info(
+                "Still on rate-limit URL after CAPTCHA solve (try %s) — "
+                "navigating to target page.",
+                cap_retry,
+            )
+            self.driver.get(url)
+            self._wait_for_page_ready(page)
+            self._sleep_after_load()
+            if not is_captcha_present(self.driver, self.logger):
+                self.logger.info("User confirmed → resuming scraping on page %s.", page)
+                break
+
+    def _rate_limit_recovery_loop(self, page: int, url: str) -> None:
+        """Stay on the loop until the rate-limit URL clears or restarts are exhausted."""
+        for rl_attempt in range(1, self.config.rate_limit_max_retries + 1):
+            if not self._on_rate_limit_url():
+                break
+
+            # CAPTCHA has higher priority than restart logic.
+            self.logger.info(
+                "Rate-limit URL detected (attempt %s) — checking for CAPTCHA first.",
+                rl_attempt,
+            )
+            captcha_was_present = handle_captcha(
+                self.driver,
+                self.logger,
+                stabilize_seconds=self.config.captcha_stabilize_seconds,
+                stop_after_detect=False,
+            )
+            if captcha_was_present:
+                if not self._on_rate_limit_url():
+                    self.logger.info(
+                        "CAPTCHA solved — rate-limit page cleared, resuming scraping."
+                    )
+                    break
+                self.logger.warning(
+                    "CAPTCHA solved but still on rate-limit page — will restart browser."
+                )
+
+            print("\n" + "=" * 60)
+            print("Rate-limit page still active (attempt %s)." % rl_attempt)
+            print("If any challenge remains in the browser, solve it now.")
+            print("Press Enter to restart the browser with a new Tor circuit,")
+            input("or just press Enter to proceed...  ")
+            print("=" * 60 + "\n")
+
+            if not self._on_rate_limit_url():
+                self.logger.info(
+                    "Rate-limit page cleared by user action — no restart needed."
+                )
+                break
+
+            self._restart_browser(rl_attempt)
+            self.logger.info(
+                "Page reloaded — navigating to page %s after restart.", page
+            )
+            self._navigate_to_target(page, url)
+
+            if is_captcha_present(self.driver, self.logger):
+                self._captcha_flow_after_restart(page, url)
+
+            if not self._on_rate_limit_url():
+                self.logger.info("Data extracted successfully — rate-limit resolved.")
+                break
+        else:
+            raise ScraperError(
+                f"Rate limit persisted on page {page} after "
+                f"{self.config.rate_limit_max_retries} browser restarts."
+            )
+
+    def _fetch_once_after_navigation(self, page: int, url: str) -> str:
+        """Run CAPTCHA + rate-limit handling, then return HTML (caller caches)."""
+        handle_captcha(
+            self.driver,
+            self.logger,
+            stabilize_seconds=self.config.captcha_stabilize_seconds,
+            stop_after_detect=self.config.captcha_stop_after_detect,
+        )
+
+        self._rate_limit_recovery_loop(page, url)
+
+        html = self.driver.page_source
+        self._save_to_cache(page, html)
+        return html
+
     def fetch_page(self, page: int) -> str:
         """Return HTML for *page*, using cache when available.
 
@@ -365,114 +429,8 @@ class MyIPScraper:
                 self.logger.info("Fetching page %s (attempt %s)", page, attempt)
                 self.driver.get(url)
                 self._wait_for_page_ready(page)
-                if self.config.page_load_wait > 0:
-                    time.sleep(self.config.page_load_wait)
-
-                handle_captcha(
-                    self.driver,
-                    self.logger,
-                    stabilize_seconds=self.config.captcha_stabilize_seconds,
-                    stop_after_detect=self.config.captcha_stop_after_detect,
-                )
-
-                for rl_attempt in range(1, self.config.rate_limit_max_retries + 1):
-                    if RATELIMIT_URL_FRAGMENT not in self.driver.current_url:
-                        break
-
-                    # CAPTCHA has higher priority than restart logic.
-                    # The rate-limit page may embed a human-verification challenge
-                    # (e.g. "I'm a human being") — detect and handle it first so
-                    # we never do an unnecessary browser restart.
-                    self.logger.info(
-                        "Rate-limit URL detected (attempt %s) — checking for CAPTCHA first.",
-                        rl_attempt,
-                    )
-                    captcha_was_present = handle_captcha(
-                        self.driver,
-                        self.logger,
-                        stabilize_seconds=self.config.captcha_stabilize_seconds,
-                        stop_after_detect=False,
-                    )
-                    if captcha_was_present:
-                        # CAPTCHA was shown and user confirmed it is solved.
-                        if RATELIMIT_URL_FRAGMENT not in self.driver.current_url:
-                            self.logger.info(
-                                "CAPTCHA solved — rate-limit page cleared, resuming scraping."
-                            )
-                            break
-                        # Still on rate-limit page even after CAPTCHA solve;
-                        # fall through to the generic restart prompt below.
-                        self.logger.warning(
-                            "CAPTCHA solved but still on rate-limit page — will restart browser."
-                        )
-
-                    # No CAPTCHA detected (or it didn't clear the rate-limit):
-                    # pause for the user before triggering a browser restart.
-                    print("\n" + "=" * 60)
-                    print("Rate-limit page still active (attempt %s)." % rl_attempt)
-                    print("If any challenge remains in the browser, solve it now.")
-                    print("Press Enter to restart the browser with a new Tor circuit,")
-                    input("or just press Enter to proceed...  ")
-                    print("=" * 60 + "\n")
-
-                    if RATELIMIT_URL_FRAGMENT not in self.driver.current_url:
-                        self.logger.info(
-                            "Rate-limit page cleared by user action — no restart needed."
-                        )
-                        break
-
-                    self._restart_browser(rl_attempt)
-                    self.logger.info("Page reloaded — navigating to page %s after restart.", page)
-                    self.driver.get(url)
-                    self._wait_for_page_ready(page)
-                    if self.config.page_load_wait > 0:
-                        time.sleep(self.config.page_load_wait)
-
-                    # CAPTCHA (including "I'm a human being" challenges) must be
-                    # handled BEFORE evaluating the rate-limit URL.  Solving the
-                    # CAPTCHA may itself navigate the browser to the target page.
-                    if is_captcha_present(self.driver, self.logger):
-                        self.logger.info(
-                            "CAPTCHA detected after restart — waiting for user to solve..."
-                        )
-                        # Let the user solve; re-check in a loop so that if solving
-                        # the challenge keeps the browser on the rate-limit page we
-                        # navigate explicitly to the target URL and try again.
-                        for _cap_retry in range(1, 4):
-                            print("\n" + "=" * 60)
-                            print("CAPTCHA detected after browser restart.")
-                            print("Solve the CAPTCHA in the browser (e.g. click 'I\u2019m a human being'),")
-                            input("then press Enter to continue...  ")
-                            print("=" * 60 + "\n")
-                            time.sleep(self.config.captcha_stabilize_seconds)
-                            if RATELIMIT_URL_FRAGMENT not in self.driver.current_url:
-                                self.logger.info("User confirmed → resuming scraping on page %s.", page)
-                                break
-                            # Still on rate-limit URL — navigate explicitly to target.
-                            self.logger.info(
-                                "Still on rate-limit URL after CAPTCHA solve (try %s) — "
-                                "navigating to target page.", _cap_retry
-                            )
-                            self.driver.get(url)
-                            self._wait_for_page_ready(page)
-                            if self.config.page_load_wait > 0:
-                                time.sleep(self.config.page_load_wait)
-                            if not is_captcha_present(self.driver, self.logger):
-                                self.logger.info("User confirmed → resuming scraping on page %s.", page)
-                                break
-
-                    if RATELIMIT_URL_FRAGMENT not in self.driver.current_url:
-                        self.logger.info("Data extracted successfully — rate-limit resolved.")
-                        break
-                else:
-                    raise ScraperError(
-                        f"Rate limit persisted on page {page} after "
-                        f"{self.config.rate_limit_max_retries} browser restarts."
-                    )
-
-                html = self.driver.page_source
-                self._save_to_cache(page, html)
-                return html
+                self._sleep_after_load()
+                return self._fetch_once_after_navigation(page, url)
 
             except (TimeoutException, WebDriverException) as exc:
                 self.logger.warning(

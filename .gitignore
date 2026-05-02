@@ -1,0 +1,55 @@
+# Byte-compiled / bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# macOS
+.DS_Store
+
+# Testing and type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+
+# Scraper runtime artifacts
+**/.cache/
+**/state/
+**/output*.json
+**/output*.jl
+**/profiles/
+
+# Local driver binaries (if downloaded into the repo)
+chromedriver
+geckodriver
+edgedriver
+msedgedriver
+
+# Large local archives / dumps
+*.zip

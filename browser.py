@@ -1,16 +1,20 @@
 import logging
 import os
 import shutil
+import shlex
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.common.by import By
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.firefox.service import Service as FirefoxService
+
+from config import BrowserConfig, ipify_url_from_env
 
 _log = logging.getLogger(__name__)
 
@@ -24,6 +28,16 @@ _DEFAULT_PORT: dict[str, int] = {
     _TOR_MODE_SYSTEM: 9050,
     _TOR_MODE_TOR_BROWSER_PROXY: 9150,
 }
+
+# Page load strategy strings accepted by Selenium FirefoxOptions.page_load_strategy.
+VALID_PAGE_LOAD_STRATEGIES: frozenset[str] = frozenset({"normal", "eager", "none"})
+
+# When polling Tor during startup, use this socket connect timeout (seconds).
+TOR_POLL_SOCKET_TIMEOUT_SEC: float = 2.0
+
+# safe_get() exponential back-off: sleep for BACKOFF_BASE**attempt seconds between retries.
+SAFE_GET_BACKOFF_BASE: int = 2
+SAFE_GET_DEFAULT_RETRIES: int = 3
 
 
 # ---------------------------------------------------------------------------
@@ -59,6 +73,14 @@ def _resolve_geckodriver_path(override: str | None) -> str:
     return found
 
 
+def _split_tor_start_command(command: str) -> list[str]:
+    """Split a Tor auto-start shell command into argv for ``subprocess.Popen`` (no shell)."""
+    parts = shlex.split(command, posix=os.name != "nt")
+    if not parts:
+        raise ValueError("MYIP_TOR_START_COMMAND is empty or produced no arguments.")
+    return parts
+
+
 def _wait_for_tor(
     host: str,
     port: int,
@@ -69,44 +91,10 @@ def _wait_for_tor(
     """Poll the Tor SOCKS port until it accepts connections or timeout expires."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if _check_tor_running(host, port, timeout=2.0):
+        if _check_tor_running(host, port, timeout=TOR_POLL_SOCKET_TIMEOUT_SEC):
             return True
         time.sleep(poll_interval)
     return False
-
-
-# ---------------------------------------------------------------------------
-# Public dataclass
-# ---------------------------------------------------------------------------
-
-@dataclass
-class BrowserConfig:
-    # "system"            — use system Tor service (default port 9050)
-    # "tor_browser_proxy" — use Tor Browser SOCKS proxy (default port 9150)
-    tor_mode: str = _TOR_MODE_SYSTEM
-    tor_host: str = "127.0.0.1"
-    # None means: derive from tor_mode using _DEFAULT_PORT.
-    tor_port: int | None = None
-    # Path to geckodriver binary. None = auto-detect via PATH.
-    geckodriver_path: str | None = None
-    headless: bool = False
-    page_load_timeout: int = 30
-    # Persistent Firefox profile directory. Reused across runs for cookies/session state.
-    profile_dir: str | None = "./profiles/myip_selenium_firefox_tor"
-    # Auto-start Tor before creating the driver when SOCKS port is unreachable.
-    tor_auto_start: bool = False
-    # Shell command used to start Tor when tor_auto_start=True.
-    # Example: "brew services start tor" or 'open -a "Tor Browser"'
-    tor_start_command: str | None = None
-    tor_startup_timeout: int = 45
-    tor_startup_poll_interval: float = 1.0
-    # Page load strategy: "normal" | "eager" | "none"
-    # "eager" (default) fires as soon as the DOM is ready, without waiting for
-    # images/stylesheets — significantly reduces per-page wait time.
-    page_load_strategy: str = "eager"
-    # Block images and web fonts to reduce bandwidth and page load time.
-    block_images: bool = True
-    block_fonts: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -127,11 +115,10 @@ def create_driver(config: BrowserConfig | None = None) -> webdriver.Firefox:
     """
     cfg = config or BrowserConfig()
 
-    _VALID_PAGE_LOAD_STRATEGIES = {"normal", "eager", "none"}
-    if cfg.page_load_strategy not in _VALID_PAGE_LOAD_STRATEGIES:
+    if cfg.page_load_strategy not in VALID_PAGE_LOAD_STRATEGIES:
         raise ValueError(
             f"Unknown MYIP_PAGE_LOAD_STRATEGY={cfg.page_load_strategy!r}. "
-            f"Valid values: {', '.join(sorted(_VALID_PAGE_LOAD_STRATEGIES))}"
+            f"Valid values: {', '.join(sorted(VALID_PAGE_LOAD_STRATEGIES))}"
         )
 
     # Hard block on the deprecated flag so operators know to update their config.
@@ -161,7 +148,11 @@ def create_driver(config: BrowserConfig | None = None) -> webdriver.Firefox:
                 effective_port,
                 cfg.tor_start_command,
             )
-            subprocess.Popen(cfg.tor_start_command, shell=True)  # noqa: S602
+            try:
+                argv = _split_tor_start_command(cfg.tor_start_command)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            subprocess.Popen(argv)
             if not _wait_for_tor(
                 cfg.tor_host,
                 effective_port,
@@ -215,6 +206,7 @@ def create_driver(config: BrowserConfig | None = None) -> webdriver.Firefox:
     if cfg.headless:
         options.add_argument("--headless")
 
+    # Selenium 4: pass driver path via Service (not deprecated kwargs on webdriver.Firefox()).
     service = FirefoxService(executable_path=_resolve_geckodriver_path(cfg.geckodriver_path))
     driver = webdriver.Firefox(service=service, options=options)
     driver.set_page_load_timeout(cfg.page_load_timeout)
@@ -245,13 +237,17 @@ def _raise_tor_unreachable(mode: str, host: str, port: int) -> None:
 def get_current_ip(driver: webdriver.Firefox) -> str:
     """Return the public IP address as seen through the Tor proxy.
 
-    Navigates to https://api.ipify.org and returns the plain-text IP.
+    Navigates to the configured IPIFY URL and returns the plain-text IP.
     """
-    safe_get(driver, "https://api.ipify.org")
-    return driver.find_element("tag name", "body").text.strip()
+    safe_get(driver, ipify_url_from_env())
+    return driver.find_element(By.TAG_NAME, "body").text.strip()
 
 
-def safe_get(driver: webdriver.Firefox, url: str, retries: int = 3) -> None:
+def safe_get(
+    driver: webdriver.Firefox,
+    url: str,
+    retries: int = SAFE_GET_DEFAULT_RETRIES,
+) -> None:
     """Navigate to *url*, retrying up to *retries* times on failure.
 
     Uses exponential back-off (2 s, 4 s) between attempts.
@@ -272,8 +268,9 @@ def safe_get(driver: webdriver.Firefox, url: str, retries: int = 3) -> None:
                 exc,
             )
             if attempt < retries:
-                time.sleep(2 ** attempt)  # exponential back-off: 2 s, 4 s
-    raise last_exc  # type: ignore[misc]
+                time.sleep(SAFE_GET_BACKOFF_BASE**attempt)  # exponential back-off: 2 s, 4 s
+    assert last_exc is not None
+    raise last_exc
 
 
 class BrowserManager:
@@ -297,11 +294,10 @@ class BrowserManager:
             self.driver.quit()
             self.driver = None
 
-    def __enter__(self) -> "BrowserManager":
+    def __enter__(self) -> Self:
         self.start()
         return self
 
     def __exit__(self, *_: object) -> None:
         self.quit()
-
 

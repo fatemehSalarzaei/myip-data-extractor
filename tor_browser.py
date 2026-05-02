@@ -11,13 +11,13 @@ Prerequisites:
 import logging
 import shutil
 import socket
-import time
 from pathlib import Path
 
 from selenium import webdriver
-from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.firefox.service import Service as FirefoxService
+
+from browser import _check_tor_running, get_current_ip, safe_get
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -29,6 +29,12 @@ TOR_SOCKS_PROXY: str = f"socks5://{TOR_HOST}:{TOR_PORT}"
 
 # Override to an absolute path if geckodriver is not on PATH.
 GECKODRIVER_PATH: str | None = None
+
+# Socket check timeout when verifying Tor is reachable (seconds).
+TOR_SOCKET_CHECK_TIMEOUT_SEC: float = 3.0
+
+# Firefox page load timeout for the smoke-test driver (seconds).
+TOR_BROWSER_PAGE_LOAD_TIMEOUT_SEC: int = 60
 
 _log = logging.getLogger(__name__)
 
@@ -57,15 +63,6 @@ def _resolve_geckodriver() -> str:
     return found
 
 
-def _check_tor_running(host: str = TOR_HOST, port: int = TOR_PORT, timeout: float = 3.0) -> bool:
-    """Return True if the Tor SOCKS5 port is accepting connections."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -83,7 +80,7 @@ def create_tor_driver(headless: bool = False) -> webdriver.Firefox:
         RuntimeError: If the Tor service is not reachable on TOR_HOST:TOR_PORT.
         FileNotFoundError: If geckodriver is not installed.
     """
-    if not _check_tor_running():
+    if not _check_tor_running(TOR_HOST, TOR_PORT, timeout=TOR_SOCKET_CHECK_TIMEOUT_SEC):
         raise RuntimeError(
             f"Tor is not running on {TOR_HOST}:{TOR_PORT}. "
             "Start it with: brew services start tor  (macOS) "
@@ -118,42 +115,20 @@ def create_tor_driver(headless: bool = False) -> webdriver.Firefox:
 
     service = FirefoxService(executable_path=_resolve_geckodriver())
     driver = webdriver.Firefox(service=service, options=options)
-    driver.set_page_load_timeout(60)
+    driver.set_page_load_timeout(TOR_BROWSER_PAGE_LOAD_TIMEOUT_SEC)
     return driver
 
 
-def get_current_ip(driver: webdriver.Firefox) -> str:
-    """Return the public IP as seen through the Tor proxy.
-
-    Navigates to https://api.ipify.org and returns the plain-text IP address.
-    """
-    safe_get(driver, "https://api.ipify.org")
-    return driver.find_element("tag name", "body").text.strip()
-
-
-def safe_get(driver: webdriver.Firefox, url: str, retries: int = 3) -> None:
-    """Navigate to *url*, retrying up to *retries* times on failure.
-
-    Uses exponential back-off (2 s, 4 s) between attempts.
-    Raises the last WebDriverException if all attempts are exhausted.
-    """
-    last_exc: WebDriverException | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            driver.get(url)
-            return
-        except WebDriverException as exc:
-            last_exc = exc
-            _log.warning(
-                "Navigation to %s failed (attempt %s/%s): %s",
-                url,
-                attempt,
-                retries,
-                exc,
-            )
-            if attempt < retries:
-                time.sleep(2 ** attempt)
-    raise last_exc  # type: ignore[misc]
+# Re-export navigation helpers from browser.py (single implementation).
+__all__ = [
+    "TOR_HOST",
+    "TOR_PORT",
+    "TOR_SOCKS_PROXY",
+    "GECKODRIVER_PATH",
+    "create_tor_driver",
+    "get_current_ip",
+    "safe_get",
+]
 
 
 # ---------------------------------------------------------------------------

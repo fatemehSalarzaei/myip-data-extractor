@@ -9,11 +9,12 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from browser import BrowserConfig, BrowserManager
+from browser import BrowserManager
+from config import load_browser_config, load_scraper_config
 from parser import MyIPParser, ParserConfig, TableParseError
-from scraper import MyIPScraper, ScraperConfig, ScraperError
+from scraper import MyIPScraper, ScraperError
 from storage import ImmediateFileWriter, Storage
-from utils import get_env_bool, get_env_float, get_env_int, get_env_str, setup_logger
+from utils import setup_logger
 
 
 # ---------------------------------------------------------------------------
@@ -79,35 +80,7 @@ def main() -> int:
     logger = setup_logger()
     args = build_arg_parser().parse_args()
 
-    scraper_config = ScraperConfig(
-        ip_start=args.ip_start,
-        ip_end=args.ip_end,
-        sort=args.sort,
-        asc=args.asc,
-        start_page=args.start_page,
-        end_page=args.end_page,
-        page_load_wait=get_env_float("MYIP_PAGE_LOAD_WAIT", 2.0),
-        page_ready_timeout=get_env_float("MYIP_PAGE_READY_TIMEOUT", 10.0),
-        page_ready_poll_frequency=get_env_float("MYIP_PAGE_READY_POLL_FREQUENCY", 0.25),
-        max_retries=get_env_int("MYIP_MAX_RETRIES", 2),
-        retry_sleep_seconds=get_env_float("MYIP_RETRY_SLEEP_SECONDS", 90.0),
-        rate_limit_sleep_seconds=get_env_float("MYIP_RATE_LIMIT_SLEEP_SECONDS", 3600.0),
-        rate_limit_max_retries=get_env_int("MYIP_RATE_LIMIT_MAX_RETRIES", 1),
-        captcha_stabilize_seconds=get_env_float("MYIP_CAPTCHA_STABILIZE_SECONDS", 5.0),
-        captcha_stop_after_detect=get_env_bool("MYIP_CAPTCHA_STOP_AFTER_DETECT", True),
-        inter_request_delay_min=get_env_float("MYIP_INTER_REQUEST_DELAY_MIN", 120.0),
-        inter_request_delay_max=get_env_float("MYIP_INTER_REQUEST_DELAY_MAX", 240.0),
-        max_pages_per_run=get_env_int("MYIP_MAX_PAGES_PER_RUN", 2),
-        cache_enabled=get_env_bool("MYIP_CACHE_ENABLED", True),
-        checkpoint_enabled=get_env_bool("MYIP_CHECKPOINT_ENABLED", True),
-        checkpoint_path=get_env_str("MYIP_CHECKPOINT_PATH", "state/myip_checkpoint.json"),
-        browser_profile_dir=get_env_str("MYIP_BROWSER_PROFILE_DIR", "./profiles/myip_selenium"),
-        use_temp_profile=get_env_bool("MYIP_USE_TEMP_PROFILE", False),
-        user_agent=get_env_str("MYIP_USER_AGENT"),
-        output_path=get_env_str("MYIP_OUTPUT_PATH", "output.json"),
-        jl_output_path=get_env_str("MYIP_JL_OUTPUT_PATH", "output.jl"),
-        diagnostic_reports_dir=get_env_str("MYIP_DIAGNOSTIC_REPORTS_DIR", "reports"),
-    )
+    scraper_config = load_scraper_config(args)
 
     table_parser = MyIPParser(ParserConfig(table_selector=args.table_selector))
     storage = Storage(args.output)
@@ -136,19 +109,7 @@ def main() -> int:
     pages_this_run = 0
 
     with ImmediateFileWriter(args.jl_output) as writer:
-        with BrowserManager(BrowserConfig(
-            profile_dir=scraper_config.browser_profile_dir,
-            tor_mode=get_env_str("MYIP_TOR_MODE", "system"),
-            tor_host=get_env_str("MYIP_TOR_HOST", "127.0.0.1"),
-            tor_port=get_env_int("MYIP_TOR_PORT", 0) or None,
-            geckodriver_path=get_env_str("MYIP_GECKODRIVER_PATH"),
-            headless=get_env_bool("MYIP_HEADLESS", False),
-            tor_auto_start=get_env_bool("MYIP_TOR_AUTO_START", False),
-            tor_start_command=get_env_str("MYIP_TOR_START_COMMAND"),
-            page_load_strategy=get_env_str("MYIP_PAGE_LOAD_STRATEGY", "eager"),
-            block_images=get_env_bool("MYIP_BLOCK_IMAGES", True),
-            block_fonts=get_env_bool("MYIP_BLOCK_FONTS", True),
-        )) as browser:
+        with BrowserManager(load_browser_config()) as browser:
             scraper = MyIPScraper(
                 driver=browser.driver,
                 config=scraper_config,
