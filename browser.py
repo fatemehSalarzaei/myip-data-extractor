@@ -6,8 +6,6 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Self
-
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.by import By
@@ -294,7 +292,7 @@ class BrowserManager:
             self.driver.quit()
             self.driver = None
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> "BrowserManager":
         self.start()
         return self
 
