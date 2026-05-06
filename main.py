@@ -41,6 +41,18 @@ def _save_checkpoint(path: str, page: int) -> None:
     )
 
 
+def _prompt_no_data_recovery(page: int, reason: str) -> bool:
+    """Pause execution for manual user action and return whether to retry."""
+    print("\n" + "=" * 72)
+    print(f"No data received on page {page}.")
+    print(f"Reason: {reason}")
+    print("Please fix the page manually in the browser (captcha, loading, temporary issue).")
+    print("Press Enter to retry data extraction from this same page.")
+    command = input("Or type 'q' then Enter to stop the run: ").strip().lower()
+    print("=" * 72 + "\n")
+    return command != "q"
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -137,23 +149,49 @@ def main() -> int:
                         )
                         break
 
-                    # First page of this run gets the interactive user-confirm flow
-                    if pages_this_run == 0:
-                        html = scraper.open_first_page(page)
-                    else:
-                        html = scraper.fetch_page(page)
+                    fetch_attempt = 1
+                    first_fetch_for_page = True
+                    while True:
+                        if first_fetch_for_page and pages_this_run == 0:
+                            html = scraper.open_first_page(page)
+                        else:
+                            # On retries we always bypass cache to avoid stale "no data" HTML.
+                            html = scraper.fetch_page(page, use_cache=fetch_attempt == 1)
 
-                    logger.info("Parsing page %s", page)
+                        logger.info("Parsing page %s (attempt %s)", page, fetch_attempt)
+                        no_data_reason: str | None = None
+                        page_rows: list[dict[str, Any]] = []
+                        try:
+                            page_rows = table_parser.parse(html, page=page)
+                        except TableParseError as error:
+                            no_data_reason = str(error)
 
-                    try:
-                        page_rows = table_parser.parse(html, page=page)
-                    except TableParseError as error:
-                        logger.error("Parsing failed on page %s: %s", page, error)
-                        # Still count the page and save checkpoint so we skip it on resume
-                        if scraper_config.checkpoint_enabled:
-                            _save_checkpoint(scraper_config.checkpoint_path, page)
-                        pages_this_run += 1
-                        continue
+                        if no_data_reason is None and not page_rows:
+                            no_data_reason = "Parser returned an empty row set."
+                        if no_data_reason is None and any(
+                            (not row.get("web_site")) or (not row.get("website_ip_address"))
+                            for row in page_rows
+                        ):
+                            no_data_reason = (
+                                "Extracted rows are invalid (missing required fields)."
+                            )
+
+                        if no_data_reason is None:
+                            break
+
+                        logger.warning(
+                            "No data received on page %s (attempt %s): %s",
+                            page,
+                            fetch_attempt,
+                            no_data_reason,
+                        )
+                        scraper.invalidate_cache(page)
+                        if not _prompt_no_data_recovery(page, no_data_reason):
+                            raise ScraperError(
+                                f"Run stopped by user while recovering page {page} no-data state."
+                            )
+                        first_fetch_for_page = False
+                        fetch_attempt += 1
 
                     all_rows.extend(page_rows)
                     logger.info("Page %s | rows extracted: %s", page, len(page_rows))

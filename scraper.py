@@ -271,7 +271,7 @@ class MyIPScraper:
             f"/asc/{self.config.asc}/"
         )
 
-    def open_first_page(self, page: int | None = None) -> str:
+    def open_first_page(self, page: int | None = None, *, use_cache: bool = True) -> str:
         """Open *page* (defaulting to start_page) and pause for CAPTCHA / table check.
 
         If the page is already in the HTML cache the browser is not opened and
@@ -279,9 +279,10 @@ class MyIPScraper:
         """
         target = page if page is not None else self.config.start_page
 
-        cached = self._load_from_cache(target)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self._load_from_cache(target)
+            if cached is not None:
+                return cached
 
         url = self.build_page_url(target)
         self.logger.info("Opening: %s", url)
@@ -411,15 +412,16 @@ class MyIPScraper:
         self._save_to_cache(page, html)
         return html
 
-    def fetch_page(self, page: int) -> str:
+    def fetch_page(self, page: int, *, use_cache: bool = True) -> str:
         """Return HTML for *page*, using cache when available.
 
         Cache hit: returns stored HTML without touching the browser.
         Cache miss: fetches via browser, saves to cache on success.
         """
-        cached = self._load_from_cache(page)
-        if cached is not None:
-            return cached
+        if use_cache:
+            cached = self._load_from_cache(page)
+            if cached is not None:
+                return cached
 
         url = self.build_page_url(page)
         last_error: Exception | None = None
@@ -443,3 +445,14 @@ class MyIPScraper:
         raise ScraperError(
             f"Failed to load page {page} after {self.config.max_retries} attempts"
         ) from last_error
+
+    def invalidate_cache(self, page: int) -> None:
+        """Delete cached HTML for *page* so the next fetch is fresh."""
+        path = self._cache_path(page)
+        if not path.exists():
+            return
+        try:
+            path.unlink()
+            self.logger.info("Deleted stale cache for page %s: %s", page, path)
+        except OSError as exc:
+            self.logger.warning("Could not delete cache file %s: %s", path, exc)

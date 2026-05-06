@@ -15,7 +15,7 @@ build/
 venv/
 env/
 ENV/
-
+.env
 # Environment and secrets
 .env
 .env.*
