@@ -2,7 +2,7 @@ import datetime
 import json
 import logging
 from pathlib import Path
-from typing import Any, Self, TextIO
+from typing import Any, TextIO
 
 
 class Storage:
@@ -42,7 +42,7 @@ class ImmediateFileWriter:
         self._file: TextIO | None = None
         self._seen_pages: set[int] = set()
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> "ImmediateFileWriter":
         if self.path.parent and str(self.path.parent) != ".":
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._seen_pages = self._load_existing_pages()
